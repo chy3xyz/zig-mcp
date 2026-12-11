@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const registry = @import("registry.zig");
 const mcp_types = @import("../mcp/types.zig");
 const lsp_types = @import("../lsp/types.zig");
@@ -7,6 +8,23 @@ const ast_tools = @import("ast_tools.zig");
 
 const ToolContext = registry.ToolContext;
 const ToolError = registry.ToolError;
+
+/// Release a directory walker on either Zig line.
+///
+/// `std.Io.Dir.Walker.deinit` gained an `io` parameter on the 0.18 line
+/// (0.17.0-dev … 0.17.1 take none), so one call site cannot spell both. The
+/// branch condition is comptime-known, and Zig does not analyze the untaken
+/// branch, so neither compiler ever sees the other signature. Compare
+/// major/minor explicitly rather than `SemanticVersion.order` so a dev build's
+/// `dev.NNNN` metadata cannot flip the choice.
+fn deinitWalker(walker: *std.Io.Dir.Walker, io: std.Io) void {
+    const v = builtin.zig_version;
+    if (v.major == 0 and v.minor < 18) {
+        walker.deinit();
+    } else {
+        walker.deinit(io);
+    }
+}
 
 /// Register all tools into the registry.
 pub fn registerAll(reg: *registry.Registry) !void {
@@ -305,7 +323,7 @@ fn resolveSymbolAll(ctx: ToolContext, query: []const u8) ToolError![]ResolvedSym
     defer dir.close(ctx.io);
 
     var walker = dir.walk(ctx.allocator) catch return ToolError.OutOfMemory;
-    defer walker.deinit();
+    defer deinitWalker(&walker, ctx.io);
 
     var candidates: std.ArrayList([]const u8) = .empty;
     defer candidates.deinit(ctx.allocator);
@@ -1019,7 +1037,7 @@ fn workspaceZigFiles(ctx: ToolContext) ToolError![]const []const u8 {
     defer dir.close(ctx.io);
 
     var walker = dir.walk(ctx.allocator) catch return ToolError.OutOfMemory;
-    defer walker.deinit();
+    defer deinitWalker(&walker, ctx.io);
 
     var files: std.ArrayList([]const u8) = .empty;
     errdefer files.deinit(ctx.allocator);

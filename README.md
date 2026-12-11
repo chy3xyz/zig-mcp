@@ -12,7 +12,7 @@ AI assistant  <--(MCP stdio)-->  zig-mcp  <--(LSP pipes)-->  ZLS
 
 ## Requirements
 
-- [Zig](https://ziglang.org/download/) 0.17.0-dev.1415+64dfaa568 or newer
+- [Zig](https://ziglang.org/download/) 0.17.1 or newer (also builds and tests clean on 0.18.0-dev master)
 - [ZLS](https://github.com/zigtools/zls/releases) (auto-detected from PATH, or specify with `--zls-path`)
 
 ## Install
@@ -146,6 +146,27 @@ the shell it wraps: no pipes, no redirection, no working
 directory of its own. Session transcripts settle it: 526 `zig build`
 invocations through the shell, zero calls to the tool. Run those with your
 shell.
+
+## Resources
+
+`resources/list` and `resources/read` serve the documents an assistant should
+read before it writes code in a framework project — the ones a shell cannot
+produce, because they are not files in the workspace.
+
+| URI | What it is |
+|------|------------|
+| `zig://practices/zmodu` | Distilled zmodu rules: comptime route catalog vs runtime `scope` (the latter is invisible to the auth gate and OpenAPI), auth path A + RFC 7807 error bodies, outbound `HttpClient` with timeouts, CSPRNG, `PGSSLMODE` (sqlx defaults to `require`), the Redis client's IPv4-literal-only host, the Zig 0.17/0.18 API moves, `doctor` / cron locks / preflight |
+| `zig://practices/zent` | Distilled zent rules: pick the API by query shape, one page / one release mechanism (arena pages must not be `deinit`ed), raw SQL is unscoped until you splice `zent.scope`, borrowed row values, `rows_affected_known` before the count, `Decimal` for money, pool production options |
+| `zig://workspace/AGENTS.md` | The workspace's own convention doc — listed only when the file exists |
+| `zig://workspace/CLAUDE.md` | Same, for the Claude Code variant |
+| `zig://workspace/docs/BEST_PRACTICES.md` | Same, for a project that ships one |
+| `zig://workspace/docs/UPGRADING.md` | Same, for a project's dependency-upgrade log |
+
+Both practice docs are checklists distilled from the frameworks' own
+`AGENTS.md` / `docs/BEST_PRACTICES.md`, and each says so: they are a starting
+point, not a substitute for the pinned version's docs. The workspace half is an
+allowlist, not a path resolver — `resources/read` accepts only URIs that
+`resources/list` can produce, so a crafted URI cannot walk out of the project.
 
 ## How it works
 

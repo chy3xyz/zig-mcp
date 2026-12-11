@@ -61,10 +61,13 @@ pub const Resource = struct {
 };
 
 /// MCP resource content.
+///
+/// `text` is owned by the caller (mutable so it can be released without a
+/// `@constCast`): a reader allocates it, serializes it, and frees it.
 pub const ResourceContent = struct {
     uri: []const u8,
     mimeType: ?[]const u8 = null,
-    text: ?[]const u8 = null,
+    text: ?[]u8 = null,
 };
 
 // ── Tests ──

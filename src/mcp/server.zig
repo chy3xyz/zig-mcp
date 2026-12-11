@@ -3,6 +3,7 @@ const json_rpc = @import("../types/json_rpc.zig");
 const mcp_types = @import("types.zig");
 const McpTransport = @import("transport.zig").McpTransport;
 const Registry = @import("../bridge/registry.zig").Registry;
+const resources = @import("../bridge/resources.zig");
 const ToolContext = @import("../bridge/registry.zig").ToolContext;
 const ToolError = @import("../bridge/registry.zig").ToolError;
 const LspClient = @import("../lsp/client.zig").LspClient;
@@ -19,7 +20,7 @@ pub const State = enum {
 };
 
 pub const protocol_version = "2024-11-05";
-pub const server_version = "0.3.0";
+pub const server_version = "0.4.0";
 
 pub const McpServer = struct {
     state: State = .uninitialized,
@@ -144,6 +145,8 @@ pub const McpServer = struct {
             try self.handleToolsCall(allocator, id, params);
         } else if (std.mem.eql(u8, method, "resources/list")) {
             try self.handleResourcesList(allocator, id);
+        } else if (std.mem.eql(u8, method, "resources/read")) {
+            try self.handleResourcesRead(allocator, id, params);
         } else if (std.mem.eql(u8, method, "ping")) {
             if (id) |rid| {
                 try self.send(allocator, try json_rpc.writeResponse(allocator, rid, .{}));
@@ -388,8 +391,39 @@ pub const McpServer = struct {
         const rid = id orelse return;
         // `resources` must be a JSON array. An empty `[]const u8` would
         // serialize as the string "", which clients reject.
-        const empty: []const mcp_types.Resource = &.{};
-        try self.send(allocator, try json_rpc.writeResponse(allocator, rid, .{ .resources = empty }));
+        const list = resources.listResources(allocator, self.io, self.workspace) catch |err| {
+            return self.sendError(allocator, rid, json_rpc.ErrorCode.internal_error, @errorName(err));
+        };
+        // Every field is static, so the slice is the whole allocation. The
+        // request arena would mop it up, but handlers are also driven with a
+        // plain allocator by the failing-allocator test, which counts leaks.
+        defer allocator.free(list);
+        try self.send(allocator, try json_rpc.writeResponse(allocator, rid, .{ .resources = list }));
+    }
+
+    /// `resources/read` — one `contents` entry, or a JSON-RPC error.
+    ///
+    /// Only URIs that `resources/list` can produce are accepted; the workspace
+    /// half is an allowlist, so an unknown or traversing URI is `invalid_params`
+    /// rather than a file read.
+    fn handleResourcesRead(self: *McpServer, allocator: std.mem.Allocator, id: ?json_rpc.RequestId, params: std.json.Value) !void {
+        const rid = id orelse return;
+
+        const uri = switch (params) {
+            .object => |obj| switch (obj.get("uri") orelse .null) {
+                .string => |s| s,
+                else => return self.sendError(allocator, rid, json_rpc.ErrorCode.invalid_params, "params.uri must be a string"),
+            },
+            else => return self.sendError(allocator, rid, json_rpc.ErrorCode.invalid_params, "params must be an object"),
+        };
+
+        const content = resources.readResource(allocator, self.io, self.workspace, uri) catch |err| switch (err) {
+            error.UnknownResource, error.ResourceNotFound => return self.sendError(allocator, rid, json_rpc.ErrorCode.invalid_params, "Unknown resource uri"),
+            else => return self.sendError(allocator, rid, json_rpc.ErrorCode.internal_error, @errorName(err)),
+        };
+
+        defer if (content.text) |text| allocator.free(text);
+        try self.send(allocator, try json_rpc.writeResponse(allocator, rid, .{ .contents = &[_]mcp_types.ResourceContent{content} }));
     }
 };
 
@@ -670,7 +704,7 @@ test "handleMessage tools/call reports a failing tool as an MCP error result" {
     );
 }
 
-test "resources/list returns an empty JSON array, not an empty string" {
+test "resources/list is a JSON array carrying the practice docs" {
     const alloc = std.testing.allocator;
     var ctx = try TestSetup.init(alloc);
     ctx.start();
@@ -684,9 +718,64 @@ test "resources/list returns an empty JSON array, not an empty string" {
     defer alloc.free(resp);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, resp, .{});
     defer parsed.deinit();
-    const resources = parsed.value.object.get("result").?.object.get("resources").?;
-    try std.testing.expect(resources == .array);
-    try std.testing.expectEqual(@as(usize, 0), resources.array.items.len);
+    // `resources` must be a JSON array: an empty `[]const Resource` serializes
+    // as the string "", which clients reject.
+    const list = parsed.value.object.get("result").?.object.get("resources").?;
+    try std.testing.expect(list == .array);
+
+    var practice_uris: usize = 0;
+    for (list.array.items) |item| {
+        const uri = item.object.get("uri").?.string;
+        if (std.mem.startsWith(u8, uri, "zig://practices/")) practice_uris += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), practice_uris);
+}
+
+test "resources/read returns the practice markdown" {
+    const alloc = std.testing.allocator;
+    var ctx = try TestSetup.init(alloc);
+    ctx.start();
+    defer ctx.deinit();
+
+    try ctx.handle(
+        \\{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"zig://practices/zmodu"}}
+    );
+
+    const resp = try ctx.getResponse();
+    defer alloc.free(resp);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, resp, .{});
+    defer parsed.deinit();
+    const contents = parsed.value.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), contents.len);
+
+    const first = contents[0].object;
+    try std.testing.expectEqualStrings("zig://practices/zmodu", first.get("uri").?.string);
+    try std.testing.expectEqualStrings("text/markdown", first.get("mimeType").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, first.get("text").?.string, "authFromCatalog") != null);
+}
+
+test "resources/read rejects an unknown uri" {
+    const alloc = std.testing.allocator;
+    var ctx = try TestSetup.init(alloc);
+    ctx.start();
+    defer ctx.deinit();
+
+    try ctx.handle(
+        \\{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"zig://workspace/../../etc/passwd"}}
+    );
+    try expectErrorCode(alloc, &ctx, -32602);
+}
+
+test "resources/read rejects params without a uri" {
+    const alloc = std.testing.allocator;
+    var ctx = try TestSetup.init(alloc);
+    ctx.start();
+    defer ctx.deinit();
+
+    try ctx.handle(
+        \\{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{}}
+    );
+    try expectErrorCode(alloc, &ctx, -32602);
 }
 
 test "tools/list emits an object schema for every registered tool" {
