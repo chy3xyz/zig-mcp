@@ -68,10 +68,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--zls-path")) {
             zls_path_arg = args.next() orelse return missingValue(arg);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printUsage();
+            printUsage(init.io);
             return;
         } else if (std.mem.eql(u8, arg, "--version")) {
-            std.debug.print("zig-mcp {s}\n", .{server_version});
+            var buf: [64]u8 = undefined;
+            writeStdout(init.io, versionLine(&buf));
             return;
         } else {
             std.debug.print("Error: unknown option '{s}'. Try --help.\n", .{arg});
@@ -194,8 +195,34 @@ fn missingValue(option: []const u8) noreturn {
     std.process.exit(2);
 }
 
-fn printUsage() void {
-    std.debug.print(
+/// Write informational output (`--version`, `--help`) to stdout.
+///
+/// Both paths return before the MCP transport exists, so stdout carries no
+/// protocol traffic yet and is safe to write to. `std.debug.print` sends
+/// everything to stderr, which is where `$(zig-mcp --version)` and a script
+/// reading the pipe capture nothing — the defect this replaces.
+///
+/// Errors stay on stderr (see `missingValue`): a usage mistake is not output
+/// the caller asked for, and it exits non-zero.
+fn writeStdout(io: std.Io, text: []const u8) void {
+    // A failed write means stdout is already gone (closed pipe). There is
+    // nowhere left to report that, and both callers exit right after.
+    std.Io.File.stdout().writeStreamingAll(io, text) catch {};
+}
+
+/// The `--version` line, newline included. The slice borrows `buf`.
+fn versionLine(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "zig-mcp {s}\n", .{server_version}) catch "";
+}
+
+fn printUsage(io: std.Io) void {
+    writeStdout(io, usageText());
+}
+
+/// The `--help` text. Plain text, not a format string: it goes to stdout
+/// verbatim, so the JSON braces in the example are single, not `{{`-escaped.
+fn usageText() []const u8 {
+    return
         \\zig-mcp - MCP server for Zig (ZLS bridge)
         \\
         \\Usage: zig-mcp [options]
@@ -207,17 +234,34 @@ fn printUsage() void {
         \\  --version                Show version
         \\
         \\The server communicates via newline-delimited JSON-RPC on stdin/stdout.
-        \\Stderr is used for logging.
+        \\Stderr is used for logging. --help and --version print to stdout and exit.
         \\
         \\Example MCP config (~/.claude/mcp_servers.json):
-        \\  {{
-        \\    "mcpServers": {{
-        \\      "zig-mcp": {{
+        \\  {
+        \\    "mcpServers": {
+        \\      "zig-mcp": {
         \\        "command": "/path/to/zig-mcp",
         \\        "args": ["--workspace", "/path/to/project"]
-        \\      }}
-        \\    }}
-        \\  }}
+        \\      }
+        \\    }
+        \\  }
         \\
-    , .{});
+    ;
+}
+
+// ── Tests ──
+
+test "version line is the server version, newline included" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("zig-mcp " ++ server_version ++ "\n", versionLine(&buf));
+}
+
+test "usage text is plain text: no format escapes survive to stdout" {
+    const text = usageText();
+    // `{{` / `}}` only exist in a format string; a literal write must ship
+    // single braces or the example config reads as broken JSON.
+    try std.testing.expect(std.mem.indexOf(u8, text, "{{") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "}}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"mcpServers\": {") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "}\n"));
 }
